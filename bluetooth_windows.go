@@ -123,7 +123,9 @@ func findBudsDevice() (*btDevice, error) {
 		name := syscall.UTF16ToString(info.Name[:])
 		lower := strings.ToLower(name)
 		score := -1
-		if strings.Contains(lower, "buds3 pro") {
+		if lower == "sv.yurie_buds3pro" {
+			score = 20
+		} else if strings.Contains(lower, "buds3 pro") || strings.Contains(lower, "buds3pro") {
 			score = 10
 		} else if strings.Contains(lower, "buds3") {
 			score = 6
