@@ -10,9 +10,6 @@ import (
 )
 
 const (
-	winWidth  = 520
-	winHeight = 142
-
 	wmDestroy     = 0x0002
 	wmPaint       = 0x000F
 	wmEraseBkgnd  = 0x0014
@@ -61,8 +58,10 @@ const (
 	menuReconnect = 1002
 	menuExit      = 1003
 
-	dwmwaCornerPref = 33
-	dwmwcpRound     = 2
+	dwmwaUseImmersiveDarkMode = 20
+	dwmwaCornerPref           = 33
+	dwmwaBorderColor          = 34
+	dwmwcpRound               = 2
 
 	idiApplication = 32512
 	idcArrow       = 32512
@@ -72,12 +71,15 @@ const (
 
 	tmeLeave = 0x00000002
 
-	dtCenter     = 0x00000001
-	dtVCenter    = 0x00000004
-	dtSingleLine = 0x00000020
+	dtTop        = 0x00000000
 	dtLeft       = 0x00000000
+	dtCenter     = 0x00000001
 	dtRight      = 0x00000002
+	dtVCenter    = 0x00000004
+	dtWordBreak  = 0x00000010
+	dtSingleLine = 0x00000020
 	transparent  = 1
+	dibRGBColors = 0
 
 	psSolid          = 0
 	fwNormal         = 400
@@ -149,7 +151,22 @@ var (
 	procCreateFontW            = modGdi32.NewProc("CreateFontW")
 	procSetBkMode              = modGdi32.NewProc("SetBkMode")
 	procSetTextColor           = modGdi32.NewProc("SetTextColor")
+	procSetDIBitsToDevice      = modGdi32.NewProc("SetDIBitsToDevice")
 )
+
+type bitmapInfoHeader struct {
+	Size          uint32
+	Width         int32
+	Height        int32
+	Planes        uint16
+	BitCount      uint16
+	Compression   uint32
+	SizeImage     uint32
+	XPelsPerMeter int32
+	YPelsPerMeter int32
+	ClrUsed       uint32
+	ClrImportant  uint32
+}
 
 type wndClassExW struct {
 	Size       uint32
@@ -168,10 +185,6 @@ type wndClassExW struct {
 
 type point struct {
 	X, Y int32
-}
-
-type rect struct {
-	Left, Top, Right, Bottom int32
 }
 
 type msg struct {
@@ -217,20 +230,6 @@ type notifyIconDataW struct {
 	BalloonIcon      uintptr
 }
 
-type tileDef struct {
-	Mode  NoiseControlMode
-	Label string
-	Key   string
-	Rect  rect
-}
-
-var tiles = []tileDef{
-	{Mode: ModeANC, Label: "ANC", Key: "1"},
-	{Mode: ModeAdaptive, Label: "Адаптивний", Key: "2"},
-	{Mode: ModeOff, Label: "Звичайний", Key: "3"},
-	{Mode: ModeAmbient, Label: "Прозорість", Key: "4"},
-}
-
 type iconInfo struct {
 	FIcon    int32
 	XHotspot uint32
@@ -247,10 +246,10 @@ var (
 	trackingLeaf         = false
 	nid                  notifyIconDataW
 	fontTitle            uintptr
+	fontTitleActive      uintptr
 	fontStatus           uintptr
 	trayIconConnected    uintptr
 	trayIconDisconnected uintptr
-	connectBtnRect       = rect{Left: winWidth - 118, Top: 5, Right: winWidth - 14, Bottom: 27}
 )
 
 func createTrayIcon(connected bool) uintptr {
@@ -303,21 +302,6 @@ func createTrayIcon(connected bool) uintptr {
 	return hIcon
 }
 
-func modeLabel(m NoiseControlMode) string {
-	switch m {
-	case ModeANC:
-		return "ANC"
-	case ModeAdaptive:
-		return "Адаптивний"
-	case ModeOff:
-		return "Звичайний"
-	case ModeAmbient:
-		return "Прозорість"
-	default:
-		return "Невідомо"
-	}
-}
-
 func updateTrayIcon() {
 	if appHwnd == 0 {
 		return
@@ -349,29 +333,8 @@ func rgb(r, g, b byte) uintptr {
 	return uintptr(uint32(r) | uint32(g)<<8 | uint32(b)<<16)
 }
 
-func computeTileRects() {
-	padX := int32(14)
-	gap := int32(10)
-	top := int32(34)
-	bottom := int32(winHeight - 14)
-	tileW := (int32(winWidth) - 2*padX - gap*int32(len(tiles)-1)) / int32(len(tiles))
-	for i := range tiles {
-		x := padX + int32(i)*(tileW+gap)
-		tiles[i].Rect = rect{Left: x, Top: top, Right: x + tileW, Bottom: bottom}
-	}
-}
-
-func hitTestTile(x, y int32) int {
-	for i, t := range tiles {
-		if x >= t.Rect.Left && x <= t.Rect.Right && y >= t.Rect.Top && y <= t.Rect.Bottom {
-			return i
-		}
-	}
-	return -1
-}
-
-func hitTestConnect(x, y int32) bool {
-	return x >= connectBtnRect.Left && x <= connectBtnRect.Right && y >= connectBtnRect.Top && y <= connectBtnRect.Bottom
+func colorRef(c colorRGB) uintptr {
+	return rgb(c.R, c.G, c.B)
 }
 
 func toggleWidget() {
@@ -426,55 +389,15 @@ func drawLine(hdc uintptr, x1, y1, x2, y2 int32) {
 	procLineTo.Call(hdc, uintptr(x2), uintptr(y2))
 }
 
-func drawModeIcon(hdc uintptr, mode NoiseControlMode, cx, cy int32, color uintptr) {
-	pen, _, _ := procCreatePen.Call(psSolid, 2, color)
-	oldPen, _, _ := procSelectObject.Call(hdc, pen)
-	defer func() {
-		procSelectObject.Call(hdc, oldPen)
-		procDeleteObject.Call(pen)
-	}()
-
-	switch mode {
-	case ModeANC:
-		// Sound bars + diagonal slash
-		bars := []struct{ dx, h int32 }{{-10, 4}, {-5, 8}, {0, 12}, {5, 8}, {10, 4}}
-		for _, b := range bars {
-			drawLine(hdc, cx+b.dx, cy-b.h, cx+b.dx, cy+b.h)
-		}
-		drawLine(hdc, cx-12, cy-11, cx+12, cy+11)
-
-	case ModeAdaptive:
-		// Adaptive waves with top dot
-		bars := []struct{ dx, h int32 }{{-9, 6}, {-3, 10}, {3, 6}, {9, 10}}
-		for _, b := range bars {
-			drawLine(hdc, cx+b.dx, cy-b.h+2, cx+b.dx, cy+b.h+2)
-		}
-		brush, _, _ := procCreateSolidBrush.Call(color)
-		oldBrush, _, _ := procSelectObject.Call(hdc, brush)
-		procEllipse.Call(hdc, uintptr(cx-2), uintptr(cy-14), uintptr(cx+3), uintptr(cy-9))
-		procSelectObject.Call(hdc, oldBrush)
-		procDeleteObject.Call(brush)
-
-	case ModeOff:
-		// Circle with horizontal minus (like screenshot)
-		nullBrush, _, _ := procCreateSolidBrush.Call(rgb(0, 0, 0))
-		_ = nullBrush
-		// Draw circle using hollow fill? Use background-matched ellipse or just arcs:
-		// Simpler: draw circle outline with transparent brush via GetStockObject(NULL_BRUSH=5)
-		modGdi := modGdi32.NewProc("GetStockObject")
-		hollow, _, _ := modGdi.Call(5)
-		oldBrush, _, _ := procSelectObject.Call(hdc, hollow)
-		procEllipse.Call(hdc, uintptr(cx-11), uintptr(cy-11), uintptr(cx+11), uintptr(cy+11))
-		procSelectObject.Call(hdc, oldBrush)
-		drawLine(hdc, cx-5, cy, cx+5, cy)
-
-	case ModeAmbient:
-		// Sound wave bars (like screenshot)
-		bars := []struct{ dx, h int32 }{{-10, 4}, {-5, 8}, {0, 12}, {5, 8}, {10, 4}}
-		for _, b := range bars {
-			drawLine(hdc, cx+b.dx, cy-b.h, cx+b.dx, cy+b.h)
-		}
+func drawText(hdc uintptr, text string, r rect, flags uintptr) {
+	if text == "" {
+		return
 	}
+	u16, err := syscall.UTF16FromString(text)
+	if err != nil || len(u16) <= 1 {
+		return
+	}
+	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)-1), uintptr(unsafe.Pointer(&r)), flags)
 }
 
 func paintWindow(hwnd uintptr) {
@@ -492,110 +415,72 @@ func paintWindow(hwnd uintptr) {
 		procDeleteDC.Call(memDC)
 	}()
 
-	// Card background
-	bgBrush, _, _ := procCreateSolidBrush.Call(rgb(248, 249, 251))
-	fullRect := rect{0, 0, winWidth, winHeight}
-	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&fullRect)), bgBrush)
-	procDeleteObject.Call(bgBrush)
-
 	connected, connecting, _, statusText, currentMode := appClient.State()
 
-	// Top status dot
-	dotColor := rgb(234, 179, 8) // amber
-	if connected {
-		dotColor = rgb(16, 185, 129) // green
-	}
-	dotBrush, _, _ := procCreateSolidBrush.Call(dotColor)
-	dotPen, _, _ := procCreatePen.Call(psSolid, 1, dotColor)
-	oldB, _, _ := procSelectObject.Call(memDC, dotBrush)
-	oldP, _, _ := procSelectObject.Call(memDC, dotPen)
-	procEllipse.Call(memDC, 16, 12, 24, 20)
-	procSelectObject.Call(memDC, oldB)
-	procSelectObject.Call(memDC, oldP)
-	procDeleteObject.Call(dotBrush)
-	procDeleteObject.Call(dotPen)
+	pixels := renderWidgetBGRA(renderState{
+		Connected:    connected,
+		Connecting:   connecting,
+		CurrentMode:  currentMode,
+		HoverIdx:     hoverIdx,
+		HoverConnect: hoverConnect,
+	})
 
-	// Status text (left) & either Hotkey hint (when connected) or Connect button (when disconnected)
+	var bmi bitmapInfoHeader
+	bmi.Size = uint32(unsafe.Sizeof(bmi))
+	bmi.Width = winWidth
+	bmi.Height = -winHeight // negative = top-down DIB
+	bmi.Planes = 1
+	bmi.BitCount = 32
+	procSetDIBitsToDevice.Call(
+		memDC,
+		0, 0, winWidth, winHeight,
+		0, 0,
+		0, winHeight,
+		uintptr(unsafe.Pointer(&pixels[0])),
+		uintptr(unsafe.Pointer(&bmi)),
+		dibRGBColors,
+	)
+
+	// Top header text & right hint / Connect pill label
 	procSetBkMode.Call(memDC, transparent)
 	oldFont, _, _ := procSelectObject.Call(memDC, fontStatus)
-	procSetTextColor.Call(memDC, rgb(75, 85, 99))
 
-	statusRect := rect{Left: 30, Top: 7, Right: winWidth - 126, Bottom: 26}
-	stUTF16, _ := syscall.UTF16FromString(statusText)
-	procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&stUTF16[0])), uintptr(len(stUTF16)-1), uintptr(unsafe.Pointer(&statusRect)), dtLeft|dtVCenter|dtSingleLine)
+	procSetTextColor.Call(memDC, colorRef(colStatusText))
+	statusRect := rect{Left: 32, Top: 7, Right: winWidth - 128, Bottom: 27}
+	drawText(memDC, statusText, statusRect, dtLeft|dtVCenter|dtSingleLine)
 
 	if connected {
-		procSetTextColor.Call(memDC, rgb(148, 163, 184))
-		hintRect := rect{Left: winWidth - 120, Top: 7, Right: winWidth - 16, Bottom: 26}
-		hintUTF16, _ := syscall.UTF16FromString("Ctrl+Alt+B")
-		procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&hintUTF16[0])), uintptr(len(hintUTF16)-1), uintptr(unsafe.Pointer(&hintRect)), dtRight|dtVCenter|dtSingleLine)
+		procSetTextColor.Call(memDC, colorRef(colHintText))
+		hintRect := rect{Left: winWidth - 120, Top: 7, Right: winWidth - 16, Bottom: 27}
+		drawText(memDC, "Ctrl+Alt+B", hintRect, dtRight|dtVCenter|dtSingleLine)
 	} else {
-		btnFill := rgb(16, 185, 129)
-		btnBorder := rgb(5, 150, 105)
 		btnLabel := "Підключити"
+		btnTextColor := colConnectText
 		if connecting {
-			btnFill = rgb(203, 213, 225)
-			btnBorder = rgb(148, 163, 184)
 			btnLabel = "Підключення..."
-		} else if hoverConnect {
-			btnFill = rgb(5, 150, 105)
+			btnTextColor = colConnectDisabledText
 		}
-		bBrush, _, _ := procCreateSolidBrush.Call(btnFill)
-		bPen, _, _ := procCreatePen.Call(psSolid, 1, btnBorder)
-		ob, _, _ := procSelectObject.Call(memDC, bBrush)
-		op, _, _ := procSelectObject.Call(memDC, bPen)
-		procRoundRect.Call(memDC, uintptr(connectBtnRect.Left), uintptr(connectBtnRect.Top), uintptr(connectBtnRect.Right), uintptr(connectBtnRect.Bottom), 12, 12)
-		procSelectObject.Call(memDC, ob)
-		procSelectObject.Call(memDC, op)
-		procDeleteObject.Call(bBrush)
-		procDeleteObject.Call(bPen)
-
-		if connecting {
-			procSetTextColor.Call(memDC, rgb(51, 65, 85))
-		} else {
-			procSetTextColor.Call(memDC, rgb(255, 255, 255))
-		}
-		lblUTF16, _ := syscall.UTF16FromString(btnLabel)
-		procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&lblUTF16[0])), uintptr(len(lblUTF16)-1), uintptr(unsafe.Pointer(&connectBtnRect)), dtCenter|dtVCenter|dtSingleLine)
+		procSetTextColor.Call(memDC, colorRef(btnTextColor))
+		drawText(memDC, btnLabel, connectBtnRect, dtCenter|dtVCenter|dtSingleLine)
 	}
 
-	// Draw 4 mode tiles
-	procSelectObject.Call(memDC, fontTitle)
+	// Draw 4 mode labels aligned on a shared top baseline (supports 2-line ANC label)
 	for i, t := range tiles {
 		isActive := currentMode == t.Mode
 		isHover := i == hoverIdx
 
-		fillColor := rgb(236, 239, 244)
-		borderColor := rgb(226, 232, 240)
-		textColor := rgb(31, 41, 55)
-
 		if isActive {
-			fillColor = rgb(159, 227, 206) // mint green highlight like screenshot
-			borderColor = rgb(110, 205, 178)
-			textColor = rgb(15, 23, 42)
-		} else if isHover {
-			fillColor = rgb(224, 231, 240)
-			borderColor = rgb(203, 213, 225)
+			procSelectObject.Call(memDC, fontTitleActive)
+			procSetTextColor.Call(memDC, colorRef(colLabelActive))
+		} else {
+			procSelectObject.Call(memDC, fontTitle)
+			if isHover {
+				procSetTextColor.Call(memDC, colorRef(colLabelInactiveHover))
+			} else {
+				procSetTextColor.Call(memDC, colorRef(colLabelInactive))
+			}
 		}
-
-		tileBrush, _, _ := procCreateSolidBrush.Call(fillColor)
-		tilePen, _, _ := procCreatePen.Call(psSolid, 1, borderColor)
-		ob, _, _ := procSelectObject.Call(memDC, tileBrush)
-		op, _, _ := procSelectObject.Call(memDC, tilePen)
-		procRoundRect.Call(memDC, uintptr(t.Rect.Left), uintptr(t.Rect.Top), uintptr(t.Rect.Right), uintptr(t.Rect.Bottom), 20, 20)
-		procSelectObject.Call(memDC, ob)
-		procSelectObject.Call(memDC, op)
-		procDeleteObject.Call(tileBrush)
-		procDeleteObject.Call(tilePen)
-
-		cx := (t.Rect.Left + t.Rect.Right) / 2
-		cy := t.Rect.Top + 34
-		drawModeIcon(memDC, t.Mode, cx, cy, textColor)
-
-		procSetTextColor.Call(memDC, textColor)
-		lblRect := rect{Left: t.Rect.Left + 4, Top: t.Rect.Top + 56, Right: t.Rect.Right - 4, Bottom: t.Rect.Bottom - 8}
-		lblUTF16, _ := syscall.UTF16FromString(t.Label)
-		procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&lblUTF16[0])), uintptr(len(lblUTF16)-1), uintptr(unsafe.Pointer(&lblRect)), dtCenter|dtVCenter|dtSingleLine)
+		drawText(memDC, t.Label, t.LabelRect, dtCenter|dtTop|dtWordBreak)
 	}
 
 	procSelectObject.Call(memDC, oldFont)
@@ -640,13 +525,13 @@ func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 		case vkEscape:
 			procShowWindow.Call(hwnd, swHide)
 		case '1':
-			selectMode(ModeANC)
+			selectMode(tiles[0].Mode)
 		case '2':
-			selectMode(ModeAdaptive)
+			selectMode(tiles[1].Mode)
 		case '3':
-			selectMode(ModeOff)
+			selectMode(tiles[2].Mode)
 		case '4':
-			selectMode(ModeAmbient)
+			selectMode(tiles[3].Mode)
 		}
 		return 0
 
@@ -735,6 +620,15 @@ func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 		if trayIconDisconnected != 0 {
 			procDestroyIcon.Call(trayIconDisconnected)
 		}
+		if fontTitle != 0 {
+			procDeleteObject.Call(fontTitle)
+		}
+		if fontTitleActive != 0 {
+			procDeleteObject.Call(fontTitleActive)
+		}
+		if fontStatus != 0 {
+			procDeleteObject.Call(fontStatus)
+		}
 		appClient.Disconnect()
 		procPostQuitMessage.Call(0)
 		return 0
@@ -805,11 +699,16 @@ func main() {
 		return
 	}
 
-	// Enable native Windows 11 rounded corners
+	// Enable native Windows 11 dark mode, rounded corners, and subtle dark border
+	darkMode := uint32(1)
+	procDwmSetWindowAttribute.Call(appHwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&darkMode)), 4)
 	pref := uint32(dwmwcpRound)
 	procDwmSetWindowAttribute.Call(appHwnd, dwmwaCornerPref, uintptr(unsafe.Pointer(&pref)), 4)
+	borderColor := uint32(0x00302C2C) // #2C2C30 in 0x00BBGGRR COLORREF
+	procDwmSetWindowAttribute.Call(appHwnd, dwmwaBorderColor, uintptr(unsafe.Pointer(&borderColor)), 4)
 
-	fontTitle = createFont(-14, fwSemiBold, "Segoe UI")
+	fontTitle = createFont(-13, fwNormal, "Segoe UI")
+	fontTitleActive = createFont(-13, fwSemiBold, "Segoe UI")
 	fontStatus = createFont(-12, fwNormal, "Segoe UI")
 
 	// Register global hotkey: Ctrl + Alt + B

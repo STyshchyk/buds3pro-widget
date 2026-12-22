@@ -9,9 +9,9 @@ import (
 type NoiseControlMode byte
 
 const (
-	ModeOff      NoiseControlMode = 0 // Звичайний
-	ModeANC      NoiseControlMode = 1 // ANC
-	ModeAmbient  NoiseControlMode = 2 // Прозорість
+	ModeOff      NoiseControlMode = 0 // Вимкнено
+	ModeANC      NoiseControlMode = 1 // Активне шумопоглинання
+	ModeAmbient  NoiseControlMode = 2 // Звуковий фон
 	ModeAdaptive NoiseControlMode = 3 // Адаптивний
 	ModeUnknown  NoiseControlMode = 255
 )
