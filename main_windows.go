@@ -243,12 +243,14 @@ var (
 	appHwnd              uintptr
 	appClient            *BudsClient
 	hoverIdx             = -1
+	hoverConnect         = false
 	trackingLeaf         = false
 	nid                  notifyIconDataW
 	fontTitle            uintptr
 	fontStatus           uintptr
 	trayIconConnected    uintptr
 	trayIconDisconnected uintptr
+	connectBtnRect       = rect{Left: winWidth - 118, Top: 5, Right: winWidth - 14, Bottom: 27}
 )
 
 func createTrayIcon(connected bool) uintptr {
@@ -320,7 +322,7 @@ func updateTrayIcon() {
 	if appHwnd == 0 {
 		return
 	}
-	connected, devName, _, mode := appClient.State()
+	connected, _, devName, _, mode := appClient.State()
 	if connected && trayIconConnected != 0 {
 		nid.Icon = trayIconConnected
 	} else if !connected && trayIconDisconnected != 0 {
@@ -368,6 +370,10 @@ func hitTestTile(x, y int32) int {
 	return -1
 }
 
+func hitTestConnect(x, y int32) bool {
+	return x >= connectBtnRect.Left && x <= connectBtnRect.Right && y >= connectBtnRect.Top && y <= connectBtnRect.Bottom
+}
+
 func toggleWidget() {
 	vis, _, _ := procIsWindowVisible.Call(appHwnd)
 	if vis != 0 {
@@ -375,7 +381,7 @@ func toggleWidget() {
 		return
 	}
 	// Trigger background connect if not connected
-	connected, _, _, _ := appClient.State()
+	connected, _, _, _, _ := appClient.State()
 	if !connected {
 		go func() { _ = appClient.Connect() }()
 	}
@@ -492,7 +498,7 @@ func paintWindow(hwnd uintptr) {
 	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&fullRect)), bgBrush)
 	procDeleteObject.Call(bgBrush)
 
-	connected, _, statusText, currentMode := appClient.State()
+	connected, connecting, _, statusText, currentMode := appClient.State()
 
 	// Top status dot
 	dotColor := rgb(234, 179, 8) // amber
@@ -509,19 +515,49 @@ func paintWindow(hwnd uintptr) {
 	procDeleteObject.Call(dotBrush)
 	procDeleteObject.Call(dotPen)
 
-	// Status text (left) & Hotkey hint (right)
+	// Status text (left) & either Hotkey hint (when connected) or Connect button (when disconnected)
 	procSetBkMode.Call(memDC, transparent)
 	oldFont, _, _ := procSelectObject.Call(memDC, fontStatus)
 	procSetTextColor.Call(memDC, rgb(75, 85, 99))
 
-	statusRect := rect{Left: 30, Top: 8, Right: winWidth - 110, Bottom: 26}
+	statusRect := rect{Left: 30, Top: 7, Right: winWidth - 126, Bottom: 26}
 	stUTF16, _ := syscall.UTF16FromString(statusText)
 	procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&stUTF16[0])), uintptr(len(stUTF16)-1), uintptr(unsafe.Pointer(&statusRect)), dtLeft|dtVCenter|dtSingleLine)
 
-	procSetTextColor.Call(memDC, rgb(148, 163, 184))
-	hintRect := rect{Left: winWidth - 120, Top: 8, Right: winWidth - 16, Bottom: 26}
-	hintUTF16, _ := syscall.UTF16FromString("Ctrl+Alt+B")
-	procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&hintUTF16[0])), uintptr(len(hintUTF16)-1), uintptr(unsafe.Pointer(&hintRect)), dtRight|dtVCenter|dtSingleLine)
+	if connected {
+		procSetTextColor.Call(memDC, rgb(148, 163, 184))
+		hintRect := rect{Left: winWidth - 120, Top: 7, Right: winWidth - 16, Bottom: 26}
+		hintUTF16, _ := syscall.UTF16FromString("Ctrl+Alt+B")
+		procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&hintUTF16[0])), uintptr(len(hintUTF16)-1), uintptr(unsafe.Pointer(&hintRect)), dtRight|dtVCenter|dtSingleLine)
+	} else {
+		btnFill := rgb(16, 185, 129)
+		btnBorder := rgb(5, 150, 105)
+		btnLabel := "Підключити"
+		if connecting {
+			btnFill = rgb(203, 213, 225)
+			btnBorder = rgb(148, 163, 184)
+			btnLabel = "Підключення..."
+		} else if hoverConnect {
+			btnFill = rgb(5, 150, 105)
+		}
+		bBrush, _, _ := procCreateSolidBrush.Call(btnFill)
+		bPen, _, _ := procCreatePen.Call(psSolid, 1, btnBorder)
+		ob, _, _ := procSelectObject.Call(memDC, bBrush)
+		op, _, _ := procSelectObject.Call(memDC, bPen)
+		procRoundRect.Call(memDC, uintptr(connectBtnRect.Left), uintptr(connectBtnRect.Top), uintptr(connectBtnRect.Right), uintptr(connectBtnRect.Bottom), 12, 12)
+		procSelectObject.Call(memDC, ob)
+		procSelectObject.Call(memDC, op)
+		procDeleteObject.Call(bBrush)
+		procDeleteObject.Call(bPen)
+
+		if connecting {
+			procSetTextColor.Call(memDC, rgb(51, 65, 85))
+		} else {
+			procSetTextColor.Call(memDC, rgb(255, 255, 255))
+		}
+		lblUTF16, _ := syscall.UTF16FromString(btnLabel)
+		procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&lblUTF16[0])), uintptr(len(lblUTF16)-1), uintptr(unsafe.Pointer(&connectBtnRect)), dtCenter|dtVCenter|dtSingleLine)
+	}
 
 	// Draw 4 mode tiles
 	procSelectObject.Call(memDC, fontTitle)
@@ -627,11 +663,14 @@ func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 		x := int32(int16(lParam & 0xFFFF))
 		y := int32(int16((lParam >> 16) & 0xFFFF))
 		idx := hitTestTile(x, y)
-		if idx != hoverIdx {
+		connected, _, _, _, _ := appClient.State()
+		overConn := !connected && hitTestConnect(x, y)
+		if idx != hoverIdx || overConn != hoverConnect {
 			hoverIdx = idx
+			hoverConnect = overConn
 			procInvalidateRect.Call(hwnd, 0, 0)
 		}
-		if idx >= 0 {
+		if idx >= 0 || overConn {
 			cur, _, _ := procLoadCursorW.Call(0, idcHand)
 			procSetCursor.Call(cur)
 		} else {
@@ -642,8 +681,9 @@ func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 
 	case wmMouseLeave:
 		trackingLeaf = false
-		if hoverIdx != -1 {
+		if hoverIdx != -1 || hoverConnect {
 			hoverIdx = -1
+			hoverConnect = false
 			procInvalidateRect.Call(hwnd, 0, 0)
 		}
 		return 0
@@ -651,6 +691,11 @@ func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 	case wmLButtonUp:
 		x := int32(int16(lParam & 0xFFFF))
 		y := int32(int16((lParam >> 16) & 0xFFFF))
+		connected, _, _, _, _ := appClient.State()
+		if !connected && hitTestConnect(x, y) {
+			go func() { _ = appClient.Connect() }()
+			return 0
+		}
 		idx := hitTestTile(x, y)
 		if idx >= 0 {
 			selectMode(tiles[idx].Mode)

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
@@ -171,25 +172,50 @@ type BudsClient struct {
 	mu           sync.Mutex
 	sock         uintptr
 	connected    bool
+	connecting   bool
 	deviceName   string
+	deviceAddr   uint64
 	statusText   string
 	currentMode  NoiseControlMode
 	onStateEvent func()
 }
 
 func NewBudsClient(onStateEvent func()) *BudsClient {
+	name := "Galaxy Buds3 Pro"
+	var addr uint64
+	if dev, err := findBudsDevice(); err == nil {
+		name = dev.Name
+		addr = dev.Address
+	}
 	return &BudsClient{
 		sock:         invalidSocket,
 		currentMode:  ModeUnknown,
-		statusText:   "Підключення...",
+		deviceName:   name,
+		deviceAddr:   addr,
+		statusText:   name + " · Відключено",
 		onStateEvent: onStateEvent,
 	}
 }
 
-func (c *BudsClient) State() (connected bool, deviceName string, status string, mode NoiseControlMode) {
+func (c *BudsClient) State() (connected bool, connecting bool, deviceName string, status string, mode NoiseControlMode) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.connected, c.deviceName, c.statusText, c.currentMode
+	return c.connected, c.connecting, c.deviceName, c.statusText, c.currentMode
+}
+
+// nudgeWindowsAudio asks Windows Bluetooth stack (via WinRT) to wake/reconnect audio profiles for the paired Buds.
+func nudgeWindowsAudio(btAddr uint64) {
+	if btAddr == 0 {
+		return
+	}
+	script := fmt.Sprintf(
+		`$null = [Windows.Devices.Bluetooth.BluetoothDevice,Windows.Devices.Bluetooth,ContentType=WindowsRuntime]; `+
+			`$dev = [Windows.Devices.Bluetooth.BluetoothDevice]::FromBluetoothAddressAsync(%d).GetAwaiter().GetResult(); `+
+			`if ($dev) { $null = $dev.GetRfcommServicesAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached).GetAwaiter().GetResult() }`,
+		btAddr,
+	)
+	cmd := execCommandHidden("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	_ = cmd.Run()
 }
 
 func (c *BudsClient) Connect() error {
@@ -198,7 +224,12 @@ func (c *BudsClient) Connect() error {
 		c.mu.Unlock()
 		return nil
 	}
-	c.statusText = "Пошук Buds3 Pro..."
+	if c.connecting {
+		c.mu.Unlock()
+		return nil
+	}
+	c.connecting = true
+	c.statusText = c.deviceName + " · Підключення..."
 	c.mu.Unlock()
 	c.notify()
 
@@ -206,6 +237,16 @@ func (c *BudsClient) Connect() error {
 	if err != nil {
 		c.setDisconnected(err.Error())
 		return err
+	}
+
+	c.mu.Lock()
+	c.deviceName = dev.Name
+	c.deviceAddr = dev.Address
+	c.mu.Unlock()
+
+	// If Buds are currently on phone (not connected to PC), nudge Windows Bluetooth stack in parallel
+	if !dev.Connected {
+		go nudgeWindowsAudio(dev.Address)
 	}
 
 	sock, _, _ := procSocket.Call(afBth, sockStream, bthProtoRfcomm)
@@ -221,7 +262,7 @@ func (c *BudsClient) Connect() error {
 	if r != 0 {
 		code, _, _ := procWSAGetLastError.Call()
 		procCloseSocket.Call(sock)
-		msg := fmt.Sprintf("Не вдалося підключитися (%d)", code)
+		msg := fmt.Sprintf("%s · Не вдалося (%d)", dev.Name, code)
 		c.setDisconnected(msg)
 		return errors.New(msg)
 	}
@@ -229,6 +270,7 @@ func (c *BudsClient) Connect() error {
 	c.mu.Lock()
 	c.sock = sock
 	c.connected = true
+	c.connecting = false
 	c.deviceName = dev.Name
 	c.statusText = dev.Name
 	c.mu.Unlock()
@@ -318,9 +360,16 @@ func (c *BudsClient) readLoop(sock uintptr) {
 	c.notify()
 }
 
+func execCommandHidden(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd
+}
+
 func (c *BudsClient) setDisconnected(msg string) {
 	c.mu.Lock()
 	c.connected = false
+	c.connecting = false
 	c.statusText = msg
 	c.mu.Unlock()
 	c.notify()
